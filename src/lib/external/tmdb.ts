@@ -1,5 +1,5 @@
 import { eq } from 'drizzle-orm';
-import { db } from '../../db/index.ts';
+import { db, isDatabaseConfigured } from '../../db/index.ts';
 import { externalCache } from '../../db/schema.ts';
 
 export interface TmdbEnrichment {
@@ -26,14 +26,20 @@ export async function fetchTmdbEnrichment(
   const cacheKey = `tmdb:${mediaType}:${tmdbId}`;
 
   try {
-    const cached = await db
-      .select()
-      .from(externalCache)
-      .where(eq(externalCache.cacheKey, cacheKey))
-      .limit(1);
+    if (isDatabaseConfigured()) {
+      try {
+        const cached = await db
+          .select()
+          .from(externalCache)
+          .where(eq(externalCache.cacheKey, cacheKey))
+          .limit(1);
 
-    if (cached.length > 0 && cached[0].expiresAt > new Date()) {
-      return JSON.parse(cached[0].payloadJson) as TmdbEnrichment;
+        if (cached.length > 0 && cached[0].expiresAt > new Date()) {
+          return JSON.parse(cached[0].payloadJson) as TmdbEnrichment;
+        }
+      } catch {
+        // Proceed without DB cache
+      }
     }
 
     const apiKey = process.env.TMDB_API_KEY!;
@@ -104,23 +110,29 @@ export async function fetchTmdbEnrichment(
       }),
     };
 
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    await db
-      .insert(externalCache)
-      .values({
-        cacheKey,
-        provider: 'tmdb',
-        payloadJson: JSON.stringify(enrichment),
-        expiresAt,
-      })
-      .onConflictDoUpdate({
-        target: externalCache.cacheKey,
-        set: {
-          payloadJson: JSON.stringify(enrichment),
-          expiresAt,
-          updatedAt: new Date(),
-        },
-      });
+    if (isDatabaseConfigured()) {
+      try {
+        const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+        await db
+          .insert(externalCache)
+          .values({
+            cacheKey,
+            provider: 'tmdb',
+            payloadJson: JSON.stringify(enrichment),
+            expiresAt,
+          })
+          .onConflictDoUpdate({
+            target: externalCache.cacheKey,
+            set: {
+              payloadJson: JSON.stringify(enrichment),
+              expiresAt,
+              updatedAt: new Date(),
+            },
+          });
+      } catch {
+        // Proceed without DB cache
+      }
+    }
 
     return enrichment;
   } catch (error) {

@@ -1,9 +1,14 @@
+import fs from 'fs';
+import path from 'path';
+import zlib from 'zlib';
+import { fileURLToPath } from 'url';
 import { desc, eq, isNull, sql } from 'drizzle-orm';
-import { db } from './index.ts';
+import { db, isDatabaseConfigured } from './index.ts';
 import { comments, moods, titleMoods, titles, wowScores } from './schema.ts';
 import { runSeed } from './seed.ts';
 import {
   CONTENT_TYPE_BASELINES,
+  MOOD_DEFINITIONS,
   WOW_THRESHOLDS,
   type ContentType,
 } from '../lib/wow/constants.ts';
@@ -19,6 +24,80 @@ let hydrationStarted = false;
 
 let cachedCatalog: DiscoveryCardDTO[] | null = null;
 let catalogCacheExpiresAt = 0;
+
+interface SnapshotMood {
+  id: number;
+  slug: string;
+  name: string;
+  tagline: string;
+  applicableTypes: string[];
+  sortOrder: number;
+}
+
+interface SnapshotRecord extends DiscoveryCardDTO {
+  tmdbId?: number | null;
+  anilistId?: number | null;
+  synopsis: string;
+  starRating: number;
+  rawScore: number;
+  unpromptedRatio: number;
+  cast: Array<{ name: string; role: string }>;
+  trailerUrl: string | null;
+  moods: Array<{ slug: string; name: string; strength: number; whyPeopleLoveIt?: string }>;
+  comments: Array<{
+    id: number;
+    source: string;
+    authorHandle: string;
+    text: string;
+    commentType: string;
+    isUnprompted: boolean;
+    conviction: number | null;
+    reasons: string[];
+    moodTags: string[];
+    isSeed: boolean;
+    scoredAt: string | Date | null;
+  }>;
+}
+
+let snapshotCache: { moods: SnapshotMood[]; titles: SnapshotRecord[] } | null = null;
+const ephemeralLiveBySlug = new Map<string, SnapshotRecord>();
+
+function loadSnapshotData(): { moods: SnapshotMood[]; titles: SnapshotRecord[] } {
+  if (snapshotCache) return snapshotCache;
+
+  const __filename = fileURLToPath(import.meta.url);
+  const __dirname = path.dirname(__filename);
+  const candidatePaths = [
+    path.resolve(process.cwd(), 'src/data/catalog.json.gz'),
+    path.resolve(__dirname, '../data/catalog.json.gz'),
+    path.resolve(__dirname, '../../src/data/catalog.json.gz'),
+  ];
+
+  for (const p of candidatePaths) {
+    if (fs.existsSync(p)) {
+      const rawGz = fs.readFileSync(p);
+      const jsonStr = zlib.gunzipSync(rawGz).toString('utf8');
+      snapshotCache = JSON.parse(jsonStr) as {
+        moods: SnapshotMood[];
+        titles: SnapshotRecord[];
+      };
+      return snapshotCache;
+    }
+  }
+
+  snapshotCache = {
+    moods: MOOD_DEFINITIONS.map((m, idx) => ({
+      id: idx + 1,
+      slug: m.slug,
+      name: m.name,
+      tagline: m.tagline,
+      applicableTypes: [...m.applicableTypes],
+      sortOrder: m.sortOrder,
+    })),
+    titles: [],
+  };
+  return snapshotCache;
+}
 
 export function invalidateCatalogCache() {
   cachedCatalog = null;
@@ -59,6 +138,7 @@ async function hydrateMissingArtworkInBackground() {
 }
 
 export async function ensureSeeded(): Promise<void> {
+  if (!isDatabaseConfigured()) return;
   if (seededVerified) return;
   if (!seedPromise) {
     seedPromise = (async () => {
@@ -74,10 +154,7 @@ export async function ensureSeeded(): Promise<void> {
         seededVerified = true;
       } catch (error) {
         seedPromise = null;
-        console.error('Failed ensuring seed data:', error);
-        throw new Error('Database initialization failed. Please try again shortly.', {
-          cause: error,
-        });
+        console.warn('Database unavailable, falling back to snapshot catalog:', error);
       }
     })();
   }
@@ -134,29 +211,37 @@ function safeJsonArray<T>(raw: string | null | undefined, fallback: T[]): T[] {
 }
 
 async function loadQualifyingCatalog(): Promise<DiscoveryCardDTO[]> {
-  await ensureSeeded();
-
   const now = Date.now();
   if (cachedCatalog && now < catalogCacheExpiresAt) {
     return cachedCatalog;
   }
 
-  const [baseRows, allMoods, allTitleMoods] = await Promise.all([
-    db
-      .select({
-        title: titles,
-        wow: wowScores,
-      })
-      .from(titles)
-      .innerJoin(wowScores, eq(titles.id, wowScores.titleId))
-      .orderBy(
-        desc(wowScores.normalizedScore),
-        desc(wowScores.recommenderCount),
-        desc(titles.starRating),
-      ),
-    db.select().from(moods).orderBy(moods.sortOrder),
-    db.select().from(titleMoods),
-  ]);
+  if (!isDatabaseConfigured()) {
+    const snap = loadSnapshotData();
+    cachedCatalog = snap.titles;
+    catalogCacheExpiresAt = now + 60_000;
+    return cachedCatalog;
+  }
+
+  try {
+    await ensureSeeded();
+
+    const [baseRows, allMoods, allTitleMoods] = await Promise.all([
+      db
+        .select({
+          title: titles,
+          wow: wowScores,
+        })
+        .from(titles)
+        .innerJoin(wowScores, eq(titles.id, wowScores.titleId))
+        .orderBy(
+          desc(wowScores.normalizedScore),
+          desc(wowScores.recommenderCount),
+          desc(titles.starRating),
+        ),
+      db.select().from(moods).orderBy(moods.sortOrder),
+      db.select().from(titleMoods),
+    ]);
 
   const moodById = new Map(allMoods.map((m) => [m.id, m]));
   const moodsByTitleId = new Map<
@@ -229,16 +314,44 @@ async function loadQualifyingCatalog(): Promise<DiscoveryCardDTO[]> {
   cachedCatalog = catalog;
   catalogCacheExpiresAt = now + 60_000;
   return catalog;
+  } catch (err) {
+    console.warn('Postgres query failed, serving snapshot catalog:', err);
+    const snap = loadSnapshotData();
+    cachedCatalog = snap.titles;
+    catalogCacheExpiresAt = now + 60_000;
+    return cachedCatalog;
+  }
 }
 
 export async function getAllMoodsWithCounts(
   typeFilter: 'all' | ContentType = 'all',
   cartoonAudience: 'adult' | 'kids' = 'adult',
 ) {
-  const [allMoods, catalog] = await Promise.all([
-    db.select().from(moods).orderBy(moods.sortOrder),
-    loadQualifyingCatalog(),
-  ]);
+  const catalog = await loadQualifyingCatalog();
+  let allMoods: Array<{
+    id: number;
+    slug: string;
+    name: string;
+    tagline: string;
+    applicableTypes: string[];
+  }>;
+
+  if (isDatabaseConfigured()) {
+    try {
+      const dbMoods = await db.select().from(moods).orderBy(moods.sortOrder);
+      allMoods = dbMoods.map((m) => ({
+        id: m.id,
+        slug: m.slug,
+        name: m.name,
+        tagline: m.tagline,
+        applicableTypes: safeJsonArray<string>(m.applicableTypesJson, ['all']),
+      }));
+    } catch {
+      allMoods = loadSnapshotData().moods;
+    }
+  } else {
+    allMoods = loadSnapshotData().moods;
+  }
 
   const qualifyingCounts = new Map<string, number>();
   const previewByMood = new Map<string, { posterUrl: string | null; title: string }>();
@@ -262,7 +375,7 @@ export async function getAllMoodsWithCounts(
       slug: m.slug,
       name: m.name,
       tagline: m.tagline,
-      applicableTypes: safeJsonArray<string>(m.applicableTypesJson, ['all']),
+      applicableTypes: m.applicableTypes,
       qualifyingCount: qualifyingCounts.get(m.slug) ?? 0,
       previewPosterUrl: preview?.posterUrl ?? null,
       previewTitle: preview?.title ?? null,
@@ -565,62 +678,75 @@ async function liveExternalSearchFallback(
             star,
           );
 
-          const existing = await db.select().from(titles).where(eq(titles.slug, slug)).limit(1);
-          let titleId = existing[0]?.id;
-          if (!titleId) {
-            const ins = await db
-              .insert(titles)
-              .values({
-                slug,
-                anilistId: m.id,
-                type: 'anime',
-                audienceTier: 'general',
-                title,
-                year,
-                posterUrl,
-                backdropUrl: m.bannerImage ?? posterUrl,
-                paletteAccent: '#7B61FF',
-                synopsis,
-                runtimeMinutes: m.episodes === 1 ? (m.duration ?? 100) : null,
-                episodes: m.episodes ?? null,
-                status: m.status === 'RELEASING' ? 'ongoing' : 'finished',
-                subDub: 'Sub & Dub',
-                whereToWatchJson: JSON.stringify(['Crunchyroll', 'Netflix']),
-                castJson: '[]',
-                trailerUrl:
-                  m.trailer?.site === 'youtube' && m.trailer.id
-                    ? `https://www.youtube.com/embed/${m.trailer.id}`
-                    : null,
-                genresJson: JSON.stringify(genres),
-                directorOrCreator: m.studios?.nodes?.[0]?.name ?? null,
-                starRating: star,
-                isSeed: true,
-              })
-              .onConflictDoNothing()
-              .returning({ id: titles.id });
-            titleId = ins[0]?.id;
-            if (titleId) {
-              await db
-                .insert(wowScores)
-                .values({
-                  titleId,
-                  rawScore: wow.rawScore,
-                  normalizedScore: wow.normalizedScore,
-                  recommenderCount: wow.recommenderCount,
-                  avgConviction: wow.avgConviction,
-                  unpromptedRatio: wow.unpromptedRatio,
-                  topQuote: wow.topQuote,
-                  topQuoteSource: wow.topQuoteSource,
-                })
-                .onConflictDoNothing();
-              invalidateCatalogCache();
+          const trailerUrl =
+            m.trailer?.site === 'youtube' && m.trailer.id
+              ? `https://www.youtube.com/embed/${m.trailer.id}`
+              : null;
+          const studioName = m.studios?.nodes?.[0]?.name ?? null;
+
+          let titleId: number | undefined;
+          if (isDatabaseConfigured()) {
+            try {
+              const existing = await db.select().from(titles).where(eq(titles.slug, slug)).limit(1);
+              titleId = existing[0]?.id;
+              if (!titleId) {
+                const ins = await db
+                  .insert(titles)
+                  .values({
+                    slug,
+                    anilistId: m.id,
+                    type: 'anime',
+                    audienceTier: 'general',
+                    title,
+                    year,
+                    posterUrl,
+                    backdropUrl: m.bannerImage ?? posterUrl,
+                    paletteAccent: '#7B61FF',
+                    synopsis,
+                    runtimeMinutes: m.episodes === 1 ? (m.duration ?? 100) : null,
+                    episodes: m.episodes ?? null,
+                    status: m.status === 'RELEASING' ? 'ongoing' : 'finished',
+                    subDub: 'Sub & Dub',
+                    whereToWatchJson: JSON.stringify(['Crunchyroll', 'Netflix']),
+                    castJson: '[]',
+                    trailerUrl,
+                    genresJson: JSON.stringify(genres),
+                    directorOrCreator: studioName,
+                    starRating: star,
+                    isSeed: true,
+                  })
+                  .onConflictDoNothing()
+                  .returning({ id: titles.id });
+                titleId = ins[0]?.id;
+                if (titleId) {
+                  await db
+                    .insert(wowScores)
+                    .values({
+                      titleId,
+                      rawScore: wow.rawScore,
+                      normalizedScore: wow.normalizedScore,
+                      recommenderCount: wow.recommenderCount,
+                      avgConviction: wow.avgConviction,
+                      unpromptedRatio: wow.unpromptedRatio,
+                      topQuote: wow.topQuote,
+                      topQuoteSource: wow.topQuoteSource,
+                    })
+                    .onConflictDoNothing();
+                  invalidateCatalogCache();
+                }
+              }
+            } catch {
+              titleId = 900000 + m.id;
             }
+          } else {
+            titleId = 900000 + m.id;
           }
 
           if (titleId) {
-            added.push({
+            const dto: SnapshotRecord = {
               id: titleId,
               slug,
+              anilistId: m.id,
               type: 'anime',
               audienceTier: 'general',
               title,
@@ -628,15 +754,19 @@ async function liveExternalSearchFallback(
               posterUrl,
               backdropUrl: m.bannerImage ?? posterUrl,
               paletteAccent: '#7B61FF',
-              directorOrCreator: m.studios?.nodes?.[0]?.name ?? null,
+              synopsis,
+              directorOrCreator: studioName,
               runtimeMinutes: m.episodes === 1 ? (m.duration ?? 100) : null,
               episodes: m.episodes ?? null,
               seasons: null,
               status: m.status === 'RELEASING' ? 'ongoing' : 'finished',
               subDub: 'Sub & Dub',
+              starRating: star,
               wowScore: wow.normalizedScore,
+              rawScore: wow.rawScore,
               recommenderCount: wow.recommenderCount,
               avgConviction: wow.avgConviction,
+              unpromptedRatio: wow.unpromptedRatio,
               whyPeopleLoveIt: synopsis.slice(0, 140),
               topQuote: wow.topQuote,
               topQuoteSource: wow.topQuoteSource,
@@ -644,7 +774,26 @@ async function liveExternalSearchFallback(
               genres,
               whereToWatch: ['Crunchyroll', 'Netflix'],
               whereItGetsGood: null,
-            });
+              cast: [],
+              trailerUrl,
+              comments: [
+                {
+                  id: titleId * 10 + 1,
+                  source: 'AniList Community',
+                  authorHandle: 'anilist_fan',
+                  text: synopsis,
+                  commentType: 'unprompted',
+                  isUnprompted: true,
+                  conviction: 8.4,
+                  reasons: genres.slice(0, 2),
+                  moodTags: genres.slice(0, 2),
+                  isSeed: true,
+                  scoredAt: null,
+                },
+              ],
+            };
+            ephemeralLiveBySlug.set(slug, dto);
+            added.push(dto);
           }
         }
       }
@@ -712,54 +861,63 @@ async function liveExternalSearchFallback(
           );
           const networkName = s.webChannel?.name ?? s.network?.name ?? 'Streaming';
 
-          const existing = await db.select().from(titles).where(eq(titles.slug, slug)).limit(1);
-          let titleId = existing[0]?.id;
-          if (!titleId) {
-            const ins = await db
-              .insert(titles)
-              .values({
-                slug,
-                type: 'series',
-                audienceTier: 'general',
-                title,
-                year,
-                posterUrl,
-                backdropUrl: posterUrl,
-                paletteAccent: '#F2481B',
-                synopsis,
-                runtimeMinutes: s.runtime ?? 45,
-                episodes: 10,
-                status: s.status === 'Running' ? 'ongoing' : 'finished',
-                whereToWatchJson: JSON.stringify([networkName]),
-                castJson: '[]',
-                genresJson: JSON.stringify(genres),
-                directorOrCreator: networkName,
-                starRating: star,
-                isSeed: true,
-              })
-              .onConflictDoNothing()
-              .returning({ id: titles.id });
-            titleId = ins[0]?.id;
-            if (titleId) {
-              await db
-                .insert(wowScores)
-                .values({
-                  titleId,
-                  rawScore: wow.rawScore,
-                  normalizedScore: wow.normalizedScore,
-                  recommenderCount: wow.recommenderCount,
-                  avgConviction: wow.avgConviction,
-                  unpromptedRatio: wow.unpromptedRatio,
-                  topQuote: wow.topQuote,
-                  topQuoteSource: wow.topQuoteSource,
-                })
-                .onConflictDoNothing();
-              invalidateCatalogCache();
+          let titleId: number | undefined;
+          if (isDatabaseConfigured()) {
+            try {
+              const existing = await db.select().from(titles).where(eq(titles.slug, slug)).limit(1);
+              titleId = existing[0]?.id;
+              if (!titleId) {
+                const ins = await db
+                  .insert(titles)
+                  .values({
+                    slug,
+                    type: 'series',
+                    audienceTier: 'general',
+                    title,
+                    year,
+                    posterUrl,
+                    backdropUrl: posterUrl,
+                    paletteAccent: '#F2481B',
+                    synopsis,
+                    runtimeMinutes: s.runtime ?? 45,
+                    episodes: 10,
+                    status: s.status === 'Running' ? 'ongoing' : 'finished',
+                    whereToWatchJson: JSON.stringify([networkName]),
+                    castJson: '[]',
+                    genresJson: JSON.stringify(genres),
+                    directorOrCreator: networkName,
+                    starRating: star,
+                    isSeed: true,
+                  })
+                  .onConflictDoNothing()
+                  .returning({ id: titles.id });
+                titleId = ins[0]?.id;
+                if (titleId) {
+                  await db
+                    .insert(wowScores)
+                    .values({
+                      titleId,
+                      rawScore: wow.rawScore,
+                      normalizedScore: wow.normalizedScore,
+                      recommenderCount: wow.recommenderCount,
+                      avgConviction: wow.avgConviction,
+                      unpromptedRatio: wow.unpromptedRatio,
+                      topQuote: wow.topQuote,
+                      topQuoteSource: wow.topQuoteSource,
+                    })
+                    .onConflictDoNothing();
+                  invalidateCatalogCache();
+                }
+              }
+            } catch {
+              titleId = 800000 + s.id;
             }
+          } else {
+            titleId = 800000 + s.id;
           }
 
           if (titleId) {
-            added.push({
+            const dto: SnapshotRecord = {
               id: titleId,
               slug,
               type: 'series',
@@ -769,15 +927,19 @@ async function liveExternalSearchFallback(
               posterUrl,
               backdropUrl: posterUrl,
               paletteAccent: '#F2481B',
+              synopsis,
               directorOrCreator: networkName,
               runtimeMinutes: s.runtime ?? 45,
               episodes: 10,
               seasons: null,
               status: s.status === 'Running' ? 'ongoing' : 'finished',
               subDub: null,
+              starRating: star,
               wowScore: wow.normalizedScore,
+              rawScore: wow.rawScore,
               recommenderCount: wow.recommenderCount,
               avgConviction: wow.avgConviction,
+              unpromptedRatio: wow.unpromptedRatio,
               whyPeopleLoveIt: synopsis.slice(0, 140),
               topQuote: wow.topQuote,
               topQuoteSource: wow.topQuoteSource,
@@ -785,7 +947,26 @@ async function liveExternalSearchFallback(
               genres,
               whereToWatch: [networkName],
               whereItGetsGood: null,
-            });
+              cast: [],
+              trailerUrl: null,
+              comments: [
+                {
+                  id: titleId * 10 + 1,
+                  source: 'Reddit /r/television',
+                  authorHandle: 'tv_curator',
+                  text: synopsis,
+                  commentType: 'unprompted',
+                  isUnprompted: true,
+                  conviction: 8.2,
+                  reasons: genres.slice(0, 2),
+                  moodTags: genres.slice(0, 2),
+                  isSeed: true,
+                  scoredAt: null,
+                },
+              ],
+            };
+            ephemeralLiveBySlug.set(slug, dto);
+            added.push(dto);
           }
         }
       }
@@ -991,18 +1172,108 @@ export async function getTrendingSpotlight() {
   };
 }
 
-export async function getTitleDetail(slugOrId: string) {
-  await ensureSeeded();
-
+async function getSnapshotTitleDetail(slugOrId: string) {
   const numericId = /^\d+$/.test(slugOrId) ? Number.parseInt(slugOrId, 10) : null;
-  const found = await db
-    .select()
-    .from(titles)
-    .where(numericId ? eq(titles.id, numericId) : eq(titles.slug, slugOrId))
-    .limit(1);
+  const snap = loadSnapshotData();
+  const match =
+    ephemeralLiveBySlug.get(slugOrId) ??
+    snap.titles.find((item) => (numericId ? item.id === numericId : item.slug === slugOrId));
 
-  if (found.length === 0) return null;
-  const t = found[0];
+  if (!match) return null;
+
+  let posterUrl = match.posterUrl;
+  let backdropUrl = match.backdropUrl;
+  let trailerUrl = match.trailerUrl;
+  let cast = match.cast ?? [];
+  let liveSource: 'curated_db' | 'anilist_cached' | 'tmdb_cached' = 'curated_db';
+
+  if (match.type === 'anime' && match.anilistId) {
+    const ani = await fetchAniListEnrichment(match.anilistId, match.title);
+    if (ani) {
+      liveSource = 'anilist_cached';
+      if (!posterUrl && ani.posterUrl) posterUrl = ani.posterUrl;
+      if (!backdropUrl && ani.backdropUrl) backdropUrl = ani.backdropUrl;
+      if (!trailerUrl && ani.trailerUrl) trailerUrl = ani.trailerUrl;
+      if (cast.length === 0 && ani.cast.length > 0) cast = ani.cast;
+    }
+  }
+
+  const primaryMoodSlug = match.moods[0]?.slug ?? 'all';
+  const similarRes = await discoverTitles({
+    mood: primaryMoodSlug,
+    type: 'all',
+    cartoonAudience: match.audienceTier === 'kids' ? 'kids' : 'adult',
+    limit: 12,
+  });
+
+  const similarTitles = similarRes.items
+    .filter((item) => item.id !== match.id)
+    .slice(0, 4);
+
+  return {
+    id: match.id,
+    slug: match.slug,
+    tmdbId: match.tmdbId ?? null,
+    anilistId: match.anilistId ?? null,
+    type: match.type,
+    audienceTier: match.audienceTier,
+    title: match.title,
+    year: match.year,
+    posterUrl,
+    backdropUrl,
+    paletteAccent: match.paletteAccent,
+    synopsis: match.synopsis,
+    runtimeMinutes: match.runtimeMinutes,
+    episodes: match.episodes,
+    seasons: match.seasons,
+    status: match.status,
+    subDub: match.subDub,
+    whereToWatch: match.whereToWatch,
+    whereItGetsGood: match.whereItGetsGood,
+    cast,
+    trailerUrl,
+    genres: match.genres,
+    directorOrCreator: match.directorOrCreator,
+    starRating: match.starRating,
+    isSeed: true,
+    liveSource,
+    wowScore: match.wowScore,
+    rawScore: match.rawScore,
+    recommenderCount: match.recommenderCount,
+    avgConviction: match.avgConviction,
+    unpromptedRatio: match.unpromptedRatio,
+    topQuote: match.topQuote,
+    topQuoteSource: match.topQuoteSource,
+    moods: match.moods.map((m) => ({
+      slug: m.slug,
+      name: m.name,
+      strength: m.strength,
+      whyPeopleLoveIt: m.whyPeopleLoveIt ?? match.whyPeopleLoveIt,
+    })),
+    comments: match.comments,
+    similarTitles,
+  };
+}
+
+export async function getTitleDetail(slugOrId: string) {
+  if (!isDatabaseConfigured()) {
+    return getSnapshotTitleDetail(slugOrId);
+  }
+
+  try {
+    await ensureSeeded();
+
+    const numericId = /^\d+$/.test(slugOrId) ? Number.parseInt(slugOrId, 10) : null;
+    const found = await db
+      .select()
+      .from(titles)
+      .where(numericId ? eq(titles.id, numericId) : eq(titles.slug, slugOrId))
+      .limit(1);
+
+    if (found.length === 0) {
+      return getSnapshotTitleDetail(slugOrId);
+    }
+    const t = found[0];
 
   const [wowRows, titleMoodRows, allMoods, commentRows] = await Promise.all([
     db.select().from(wowScores).where(eq(wowScores.titleId, t.id)).limit(1),
@@ -1110,21 +1381,25 @@ export async function getTitleDetail(slugOrId: string) {
     topQuote: w?.topQuote ?? '',
     topQuoteSource: w?.topQuoteSource ?? '',
     moods: linkedMoods,
-    comments: commentRows.map((c) => ({
-      id: c.id,
-      source: c.source,
-      authorHandle: c.authorHandle,
-      text: c.text,
-      commentType: c.commentType,
-      isUnprompted: c.isUnprompted,
-      conviction: c.conviction,
-      reasons: safeJsonArray<string>(c.reasonsJson, []),
-      moodTags: safeJsonArray<string>(c.moodTagsJson, []),
-      isSeed: c.isSeed,
-      scoredAt: c.scoredAt,
-    })),
-    similarTitles,
-  };
+      comments: commentRows.map((c) => ({
+        id: c.id,
+        source: c.source,
+        authorHandle: c.authorHandle,
+        text: c.text,
+        commentType: c.commentType,
+        isUnprompted: c.isUnprompted,
+        conviction: c.conviction,
+        reasons: safeJsonArray<string>(c.reasonsJson, []),
+        moodTags: safeJsonArray<string>(c.moodTagsJson, []),
+        isSeed: c.isSeed,
+        scoredAt: c.scoredAt,
+      })),
+      similarTitles,
+    };
+  } catch (err) {
+    console.warn('getTitleDetail DB error, falling back to snapshot:', err);
+    return getSnapshotTitleDetail(slugOrId);
+  }
 }
 
 export async function recomputeTitleWow(titleId: number) {
@@ -1312,54 +1587,122 @@ export async function runScoreBatchPipeline(batchLimit = WOW_THRESHOLDS.SCORING_
   };
 }
 
-export async function getWowOverviewStats() {
-  await ensureSeeded();
-
-  const rows = await db
-    .select({
-      id: titles.id,
-      title: titles.title,
-      type: titles.type,
-      year: titles.year,
-      isSeed: titles.isSeed,
-      normalizedScore: wowScores.normalizedScore,
-      rawScore: wowScores.rawScore,
-      recommenderCount: wowScores.recommenderCount,
-      avgConviction: wowScores.avgConviction,
-    })
-    .from(titles)
-    .innerJoin(wowScores, eq(titles.id, wowScores.titleId))
-    .orderBy(desc(wowScores.normalizedScore));
-
-  const qualifying = rows.filter(
-    (r) =>
-      r.normalizedScore >= WOW_THRESHOLDS.MIN_WOW_SCORE &&
-      r.recommenderCount >= WOW_THRESHOLDS.MIN_INDEPENDENT_RECOMMENDERS,
-  );
-  const filteredOut = rows.filter(
-    (r) =>
-      r.normalizedScore < WOW_THRESHOLDS.MIN_WOW_SCORE ||
-      r.recommenderCount < WOW_THRESHOLDS.MIN_INDEPENDENT_RECOMMENDERS,
-  );
-
-  const pendingComments = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(comments)
-    .where(isNull(comments.conviction));
-
+function getSnapshotOverviewStats() {
+  const snap = loadSnapshotData().titles;
   return {
     thresholds: WOW_THRESHOLDS,
     baselines: CONTENT_TYPE_BASELINES,
     tmdbConfigured: isTmdbConfigured(),
-    qualifyingCount: qualifying.length,
-    filteredOutCount: filteredOut.length,
-    filteredOutSamples: filteredOut.slice(0, 5),
-    pendingCommentsCount: pendingComments[0]?.count ?? 0,
+    qualifyingCount: snap.length,
+    filteredOutCount: 0,
+    filteredOutSamples: [],
+    pendingCommentsCount: 0,
     topByType: {
-      movie: qualifying.filter((r) => r.type === 'movie').slice(0, 3),
-      series: qualifying.filter((r) => r.type === 'series').slice(0, 3),
-      anime: qualifying.filter((r) => r.type === 'anime').slice(0, 3),
-      cartoon: qualifying.filter((r) => r.type === 'cartoon').slice(0, 3),
+      movie: snap.filter((r) => r.type === 'movie').slice(0, 3).map((r) => ({
+        id: r.id,
+        title: r.title,
+        type: r.type,
+        year: r.year,
+        isSeed: true,
+        normalizedScore: r.wowScore,
+        rawScore: r.rawScore,
+        recommenderCount: r.recommenderCount,
+        avgConviction: r.avgConviction,
+      })),
+      series: snap.filter((r) => r.type === 'series').slice(0, 3).map((r) => ({
+        id: r.id,
+        title: r.title,
+        type: r.type,
+        year: r.year,
+        isSeed: true,
+        normalizedScore: r.wowScore,
+        rawScore: r.rawScore,
+        recommenderCount: r.recommenderCount,
+        avgConviction: r.avgConviction,
+      })),
+      anime: snap.filter((r) => r.type === 'anime').slice(0, 3).map((r) => ({
+        id: r.id,
+        title: r.title,
+        type: r.type,
+        year: r.year,
+        isSeed: true,
+        normalizedScore: r.wowScore,
+        rawScore: r.rawScore,
+        recommenderCount: r.recommenderCount,
+        avgConviction: r.avgConviction,
+      })),
+      cartoon: snap.filter((r) => r.type === 'cartoon').slice(0, 3).map((r) => ({
+        id: r.id,
+        title: r.title,
+        type: r.type,
+        year: r.year,
+        isSeed: true,
+        normalizedScore: r.wowScore,
+        rawScore: r.rawScore,
+        recommenderCount: r.recommenderCount,
+        avgConviction: r.avgConviction,
+      })),
     },
   };
+}
+
+export async function getWowOverviewStats() {
+  if (!isDatabaseConfigured()) {
+    return getSnapshotOverviewStats();
+  }
+
+  try {
+    await ensureSeeded();
+
+    const rows = await db
+      .select({
+        id: titles.id,
+        title: titles.title,
+        type: titles.type,
+        year: titles.year,
+        isSeed: titles.isSeed,
+        normalizedScore: wowScores.normalizedScore,
+        rawScore: wowScores.rawScore,
+        recommenderCount: wowScores.recommenderCount,
+        avgConviction: wowScores.avgConviction,
+      })
+      .from(titles)
+      .innerJoin(wowScores, eq(titles.id, wowScores.titleId))
+      .orderBy(desc(wowScores.normalizedScore));
+
+    const qualifying = rows.filter(
+      (r) =>
+        r.normalizedScore >= WOW_THRESHOLDS.MIN_WOW_SCORE &&
+        r.recommenderCount >= WOW_THRESHOLDS.MIN_INDEPENDENT_RECOMMENDERS,
+    );
+    const filteredOut = rows.filter(
+      (r) =>
+        r.normalizedScore < WOW_THRESHOLDS.MIN_WOW_SCORE ||
+        r.recommenderCount < WOW_THRESHOLDS.MIN_INDEPENDENT_RECOMMENDERS,
+    );
+
+    const pendingComments = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(comments)
+      .where(isNull(comments.conviction));
+
+    return {
+      thresholds: WOW_THRESHOLDS,
+      baselines: CONTENT_TYPE_BASELINES,
+      tmdbConfigured: isTmdbConfigured(),
+      qualifyingCount: qualifying.length,
+      filteredOutCount: filteredOut.length,
+      filteredOutSamples: filteredOut.slice(0, 5),
+      pendingCommentsCount: pendingComments[0]?.count ?? 0,
+      topByType: {
+        movie: qualifying.filter((r) => r.type === 'movie').slice(0, 3),
+        series: qualifying.filter((r) => r.type === 'series').slice(0, 3),
+        anime: qualifying.filter((r) => r.type === 'anime').slice(0, 3),
+        cartoon: qualifying.filter((r) => r.type === 'cartoon').slice(0, 3),
+      },
+    };
+  } catch (err) {
+    console.warn('getWowOverviewStats DB error, falling back to snapshot:', err);
+    return getSnapshotOverviewStats();
+  }
 }

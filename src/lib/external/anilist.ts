@@ -1,5 +1,5 @@
 import { eq } from 'drizzle-orm';
-import { db } from '../../db/index.ts';
+import { db, isDatabaseConfigured } from '../../db/index.ts';
 import { externalCache } from '../../db/schema.ts';
 
 export interface AniListEnrichment {
@@ -72,14 +72,20 @@ export async function fetchAniListEnrichment(
     : `anilist:search:${searchTitle?.toLowerCase().trim()}`;
 
   try {
-    const cached = await db
-      .select()
-      .from(externalCache)
-      .where(eq(externalCache.cacheKey, cacheKey))
-      .limit(1);
+    if (isDatabaseConfigured()) {
+      try {
+        const cached = await db
+          .select()
+          .from(externalCache)
+          .where(eq(externalCache.cacheKey, cacheKey))
+          .limit(1);
 
-    if (cached.length > 0 && cached[0].expiresAt > new Date()) {
-      return JSON.parse(cached[0].payloadJson) as AniListEnrichment;
+        if (cached.length > 0 && cached[0].expiresAt > new Date()) {
+          return JSON.parse(cached[0].payloadJson) as AniListEnrichment;
+        }
+      } catch {
+        // Proceed without DB cache
+      }
     }
 
     const controller = new AbortController();
@@ -167,23 +173,29 @@ export async function fetchAniListEnrichment(
         })),
     };
 
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-    await db
-      .insert(externalCache)
-      .values({
-        cacheKey,
-        provider: 'anilist',
-        payloadJson: JSON.stringify(enrichment),
-        expiresAt,
-      })
-      .onConflictDoUpdate({
-        target: externalCache.cacheKey,
-        set: {
-          payloadJson: JSON.stringify(enrichment),
-          expiresAt,
-          updatedAt: new Date(),
-        },
-      });
+    if (isDatabaseConfigured()) {
+      try {
+        const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+        await db
+          .insert(externalCache)
+          .values({
+            cacheKey,
+            provider: 'anilist',
+            payloadJson: JSON.stringify(enrichment),
+            expiresAt,
+          })
+          .onConflictDoUpdate({
+            target: externalCache.cacheKey,
+            set: {
+              payloadJson: JSON.stringify(enrichment),
+              expiresAt,
+              updatedAt: new Date(),
+            },
+          });
+      } catch {
+        // Proceed without DB cache
+      }
+    }
 
     return enrichment;
   } catch (error) {
