@@ -12,7 +12,7 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
+import { motion } from 'motion/react';
 import type { User } from 'firebase/auth';
 import type { ContentType, DiscoveryCard, MoodSummary } from '../types/wow.ts';
 
@@ -111,9 +111,15 @@ export function MoodHero({
     if (trendingMoviesPaused || moviePairsCount <= 1) return;
     const id = setInterval(() => {
       setTrendingMoviePage((prev) => (prev + 1) % moviePairsCount);
-    }, 3500);
+    }, 4500);
     return () => clearInterval(id);
   }, [trendingMoviesPaused, moviePairsCount]);
+
+  useEffect(() => {
+    if (trendingMoviePage >= moviePairsCount) {
+      setTrendingMoviePage(0);
+    }
+  }, [trendingMoviePage, moviePairsCount]);
 
   useEffect(() => {
     if (!isCarouselHovered || candidates.length <= 1) return;
@@ -132,13 +138,10 @@ export function MoodHero({
   }, [isCarouselHovered, candidates.length]);
 
   const active = candidates[activeIndex] ?? candidates[0];
-  const visibleTrendingMovies =
-    trendingMovies.length <= 2
-      ? trendingMovies
-      : [
-          trendingMovies[(trendingMoviePage * 2) % trendingMovies.length],
-          trendingMovies[(trendingMoviePage * 2 + 1) % trendingMovies.length],
-        ];
+  const trendingMoviePairs: DiscoveryCard[][] = [];
+  for (let i = 0; i < trendingMovies.length; i += 2) {
+    trendingMoviePairs.push(trendingMovies.slice(i, i + 2));
+  }
   const compactRailItems = railTab === 'series' ? trendingSeries : trendingAnime;
   const ambientBackdrop = active?.backdropUrl ?? active?.posterUrl;
   const shouldMarquee = youMightLikeItems.length >= 3;
@@ -174,7 +177,7 @@ export function MoodHero({
       )}
 
       {/* Spatial Glass Window Container */}
-      <div className="relative z-10 mx-auto max-w-[1400px] rounded-[28px] border border-white/14 bg-[#141210]/78 p-4 backdrop-blur-2xl shadow-[0_32px_90px_rgba(0,0,0,0.75)] sm:p-6 lg:p-7">
+      <div className="relative z-10 mx-auto max-w-[1400px] rounded-[28px] border border-white/14 bg-[#141210]/92 p-4 shadow-[0_32px_90px_rgba(0,0,0,0.75)] sm:p-6 lg:p-7">
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-[280px_minmax(0,1fr)] xl:grid-cols-[300px_minmax(0,1fr)]">
           {/* LEFT SIDEBAR RAIL */}
           <aside className="flex flex-col gap-4 order-2 lg:order-1">
@@ -277,56 +280,64 @@ export function MoodHero({
                   )}
                 </div>
 
-                <AnimatePresence mode="wait">
-                  <motion.div
-                    key={trendingMoviePage}
-                    initial={{ opacity: 0, y: 6 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -6 }}
-                    transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-                    className="space-y-3"
+                <div className="h-[236px] overflow-hidden">
+                  <div
+                    className="transition-transform duration-500 ease-out will-change-transform"
+                    style={{
+                      transform: `translate3d(0, -${trendingMoviePage * 236}px, 0)`,
+                    }}
                   >
-                    {visibleTrendingMovies.map((movie) => {
-                      const thumb = movie.backdropUrl ?? movie.posterUrl;
-                      return (
-                        <button
-                          key={movie.id}
-                          type="button"
-                          onClick={() => onSelectTitle(movie.slug)}
-                          className="group relative flex h-[112px] w-full items-end justify-between overflow-hidden rounded-2xl border border-white/12 bg-[#0D0C0B] p-3.5 text-left transition-colors hover:border-[#F2481B] cursor-pointer"
-                        >
-                          {thumb && (
-                            <img
-                              src={thumb}
-                              alt=""
-                              aria-hidden="true"
-                              loading="eager"
-                              referrerPolicy="no-referrer"
-                              className="absolute inset-0 h-full w-full object-cover opacity-80 transition-transform duration-300 group-hover:scale-105"
-                            />
-                          )}
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
+                    {trendingMoviePairs.map((pair, pageIdx) => (
+                      <div
+                        key={`trending-pair-${pageIdx}`}
+                        className="flex h-[236px] shrink-0 flex-col gap-3"
+                      >
+                        {pair.map((movie) => {
+                          const thumb = movie.backdropUrl ?? movie.posterUrl;
+                          return (
+                            <button
+                              key={movie.id}
+                              type="button"
+                              onClick={() => onSelectTitle(movie.slug)}
+                              className="group relative flex h-[112px] w-full shrink-0 items-end justify-between overflow-hidden rounded-2xl border border-white/12 bg-[#171513] p-3.5 text-left transition-colors hover:border-[#F2481B] cursor-pointer"
+                            >
+                              {thumb && (
+                                <img
+                                  src={thumb}
+                                  alt=""
+                                  aria-hidden="true"
+                                  loading="eager"
+                                  referrerPolicy="no-referrer"
+                                  onError={(e) => {
+                                    e.currentTarget.style.display = 'none';
+                                  }}
+                                  className="absolute inset-0 h-full w-full object-cover opacity-80 transition-transform duration-300 group-hover:scale-105"
+                                />
+                              )}
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
 
-                          <div className="relative z-10 min-w-0 pr-2">
-                            <p className="truncate text-sm font-bold leading-snug text-[#EFE9DC] group-hover:text-[#F2481B] transition-colors">
-                              {movie.title}
-                            </p>
-                            <p className="font-mono text-[11px] text-[#EFE9DC]/70">
-                              {movie.year} · Wow {movie.wowScore.toFixed(1)}
-                            </p>
-                          </div>
+                              <div className="relative z-10 min-w-0 pr-2">
+                                <p className="truncate text-sm font-bold leading-snug text-[#EFE9DC] group-hover:text-[#F2481B] transition-colors">
+                                  {movie.title}
+                                </p>
+                                <p className="font-mono text-[11px] text-[#EFE9DC]/70">
+                                  {movie.year} · Wow {movie.wowScore.toFixed(1)}
+                                </p>
+                              </div>
 
-                          <span className="relative z-10 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#EFE9DC] text-[#0D0C0B] shadow-md transition-colors group-hover:bg-[#F2481B] group-hover:text-[#EFE9DC]">
-                            <Play
-                              className="h-3.5 w-3.5 fill-current ml-0.5"
-                              aria-hidden="true"
-                            />
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </motion.div>
-                </AnimatePresence>
+                              <span className="relative z-10 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[#EFE9DC] text-[#0D0C0B] shadow-md transition-colors group-hover:bg-[#F2481B] group-hover:text-[#EFE9DC]">
+                                <Play
+                                  className="h-3.5 w-3.5 fill-current ml-0.5"
+                                  aria-hidden="true"
+                                />
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -383,6 +394,9 @@ export function MoodHero({
                                 aria-hidden="true"
                                 loading="eager"
                                 referrerPolicy="no-referrer"
+                                onError={(e) => {
+                                  e.currentTarget.style.display = 'none';
+                                }}
                                 className="h-full w-full object-cover"
                               />
                             )}
