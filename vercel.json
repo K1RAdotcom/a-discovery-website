@@ -3,7 +3,7 @@
   "outputDirectory": "dist",
   "functions": {
     "api/index.ts": {
-      "includeFiles": "src/data/catalog.json.gz"
+      "includeFiles": "{src/data/catalog.json.gz,firebase-applet-config.json}"
     }
   },
   "rewrites": [

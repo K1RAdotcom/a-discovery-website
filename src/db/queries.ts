@@ -65,13 +65,29 @@ const ephemeralLiveBySlug = new Map<string, SnapshotRecord>();
 function loadSnapshotData(): { moods: SnapshotMood[]; titles: SnapshotRecord[] } {
   if (snapshotCache) return snapshotCache;
 
-  const __filename = fileURLToPath(import.meta.url);
-  const __dirname = path.dirname(__filename);
   const candidatePaths = [
     path.resolve(process.cwd(), 'src/data/catalog.json.gz'),
-    path.resolve(__dirname, '../data/catalog.json.gz'),
-    path.resolve(__dirname, '../../src/data/catalog.json.gz'),
+    path.resolve(process.cwd(), 'catalog.json.gz'),
   ];
+
+  try {
+    if (typeof import.meta !== 'undefined' && import.meta.url) {
+      const currentDir = path.dirname(fileURLToPath(import.meta.url));
+      candidatePaths.push(
+        path.resolve(currentDir, '../data/catalog.json.gz'),
+        path.resolve(currentDir, '../../src/data/catalog.json.gz'),
+      );
+    }
+  } catch {
+    // Ignore when transpiled to CommonJS where import.meta.url is unavailable
+  }
+
+  if (typeof __dirname !== 'undefined') {
+    candidatePaths.push(
+      path.resolve(__dirname, '../data/catalog.json.gz'),
+      path.resolve(__dirname, '../../src/data/catalog.json.gz'),
+    );
+  }
 
   for (const p of candidatePaths) {
     if (fs.existsSync(p)) {
