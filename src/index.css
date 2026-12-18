@@ -1,0 +1,91 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-body: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-cinema-bg: #0D0C0B;
+  --color-cinema-surface: #151412;
+  --color-cinema-elevated: #1D1B18;
+  --color-cinema-ember: #F2481B;
+  --color-cinema-bone: #EFE9DC;
+  --color-cinema-ash: #7C776F;
+}
+
+@layer base {
+  html {
+    background-color: #0D0C0B;
+    color: #EFE9DC;
+    font-family: var(--font-body);
+    scroll-behavior: smooth;
+  }
+
+  body {
+    letter-spacing: -0.005em;
+    overflow-x: hidden;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes wow-marquee-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.wow-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: wow-marquee-scroll 38s linear infinite;
+  will-change: transform;
+}
+
+.wow-marquee-group:hover .wow-marquee-track {
+  animation-play-state: paused;
+}
+
+.wow-marquee-track--paused {
+  animation-play-state: paused;
+}
+
+/* Custom hairline scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0D0C0B;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2C2925;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #7C776F;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

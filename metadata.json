@@ -1,0 +1,6 @@
+{
+  "name": "WOW — Cinema Discovery",
+  "description": "Find something genuinely great to watch in under 30 seconds, ranked by recommendation conviction rather than star ratings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
